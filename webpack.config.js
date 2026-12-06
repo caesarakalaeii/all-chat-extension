@@ -64,7 +64,24 @@ module.exports = (env, argv) => {
     }),
     new CopyPlugin({
       patterns: [
-        { from: 'manifest.json', to: 'manifest.json' },
+        {
+          from: 'manifest.json',
+          to: 'manifest.json',
+          // A build pointed at a non-production gateway (dev, or the e2e mock on
+          // localhost:8080) must be allowed to reach it: without this the CSP
+          // blocks every fetch and socket to it. Production output is untouched.
+          transform(content) {
+            const origin = new URL(API_URL).origin;
+            const manifest = JSON.parse(content.toString());
+            const csp = manifest.content_security_policy.extension_pages;
+            if (csp.includes(origin)) return content;
+            manifest.content_security_policy.extension_pages = csp.replace(
+              "connect-src 'self'",
+              `connect-src 'self' ${origin} ${origin.replace(/^http/, 'ws')}`
+            );
+            return JSON.stringify(manifest, null, 2);
+          },
+        },
         { from: 'assets', to: 'assets', noErrorOnMissing: true },
         { from: 'src/content-scripts/styles.css', to: 'content-scripts/styles.css', noErrorOnMissing: true },
         { from: 'LICENSE', to: 'LICENSE', toType: 'file', noErrorOnMissing: true }

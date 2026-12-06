@@ -20,7 +20,8 @@ Part of [All-Chat](https://allch.at) — the free, open-source multi-platform ch
 - **Your identity carries over** — Avatars, name gradients, avatar frames, and flair from your All-Chat profile
 - **Full emote support** — Emotes, badges, and user colors render correctly across platforms
 - **Emote autocomplete** — Type `:` to search 7TV, BTTV, and FFZ emotes (global + channel-specific)
-- **Never miss a message** — Auto-reconnects with a visual countdown if your connection drops
+- **Never miss a message** — Notices dropped or silently stalled connections, reconnects with a visual countdown, and replays the messages you missed
+- **Several streams at once** — Each All-Chat stream you have open in a tab or pop-out keeps its own live connection
 - **Visual send feedback** — Confirmation appears directly in the input field when your message is sent
 - **Rate limiting with feedback** — 20 messages/min, 100/hour with clear visual indicators
 - **Polls, predictions & points** — The streamer's live All-Chat polls and predictions appear right above the chat. Vote or wager your points with one click and watch the tallies update in real time. Sign in to take part; works the same across every platform the streamer broadcasts to.
@@ -87,7 +88,7 @@ Then load the `dist/` folder as an unpacked extension:
 
 - **Connected** — Receiving messages in real-time
 - **Connecting/Reconnecting** — Establishing connection (shows countdown)
-- **Failed** — Connection failed after 10 attempts (click reload)
+- **Failed** — The streamer's overlay is not public for viewers (click reload to retry)
 - **Disconnected** — Not connected to chat
 
 ### Notes
@@ -113,7 +114,10 @@ Two test layers:
 
 - **Playwright** (`tests/*.spec.ts`) — drives the packed extension in a real browser, plus
   lightweight source-level regression guards for wiring that needs a running backend to
-  exercise live.
+  exercise live. It loads `dist/` built against the mock gateway the suite starts on
+  `localhost:8080` (`tests/fixtures/mock-ws-server.ts`), so build with
+  `API_URL=http://localhost:8080 npm run build` first. A build pointed at a non-production
+  gateway gets that origin added to the manifest's `connect-src`.
 - **Vitest** (`tests/unit/*.test.ts`) — fast jsdom unit/component tests for pure logic such as
   the engagement hook and panel (optimistic rollback, request sequencing, native read-only
   gating, `allow_change` locking). Kept out of the Playwright run via `testIgnore`.

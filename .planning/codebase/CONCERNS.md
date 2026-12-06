@@ -11,15 +11,14 @@
 ### Architecture
 - **No message deduplication** — incoming WebSocket messages are not deduplicated; rapid reconnects could result in duplicate chat entries
 - **Unbounded message array** — `ChatContainer` likely accumulates messages without a cap, which will degrade performance on long streams
-- **Single WebSocket per extension instance** — works for single-streamer use, but is a hard constraint against multi-tab or multi-streamer scenarios
+- **One WebSocket per held streamer** (ADR 008) — a tab navigated away from All-Chat keeps holding its last streamer until it closes or requests another, so at most one idle socket per such tab stays open
 
 ---
 
 ## Known Bugs / Risk Areas
 
 ### WebSocket Reconnection
-- Race condition possible if `DISCONNECT_WEBSOCKET` is called while a reconnect timeout is pending — `reconnectTimeoutId` may not be cleared in all edge cases
-- Backoff is linear (`delay = BASE * attempts`) not exponential — at 10 attempts, delay is 10 seconds, not progressively increasing
+- Natural MV3 idle eviction cannot be exercised under Playwright (the attached debugger keeps the worker alive); eviction is simulated with CDP `ServiceWorker.stopAllWorkers` in `tests/test-ws-resilience.spec.ts`
 
 ### UI Injection (MutationObserver)
 - Duplicate container bug existed (test in `tests/test-container-cleanup.spec.ts`) — fix is in place but the detection logic is fragile; DOM mutation-based injection can re-trigger on SPA navigation

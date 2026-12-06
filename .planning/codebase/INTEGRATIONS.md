@@ -155,14 +155,13 @@
 - Types: ExtensionMessage, ExtensionResponse
 - Messages:
   - GET_STREAMER_INFO - Fetch streamer platforms and status
-  - CONNECT_WEBSOCKET - Initiate WebSocket connection
-  - DISCONNECT_WEBSOCKET - Teardown connection
+  - CONNECT_WEBSOCKET - Make the sending tab a holder of the streamer's socket (opens it if needed)
   - SEND_CHAT_MESSAGE - Submit message to chat
   - START_AUTH - Initiate OAuth flow
   - GET_AUTH_STATUS - Check authentication state
   - LOGOUT - Clear tokens
   - STORE_VIEWER_TOKEN - Save JWT after OAuth
-  - GET_CONNECTION_STATE - Query WebSocket state
+  - GET_CONNECTION_STATE - Query the socket state of the streamer the asking tab holds
 
 ---
 

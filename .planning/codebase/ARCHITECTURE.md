@@ -45,12 +45,12 @@
 ### 1. Service Worker (`src/background/service-worker.ts`)
 
 The central hub. Responsibilities:
-- Owns the single WebSocket connection to `allch.at`
-- Manages reconnection with exponential backoff (max 10 attempts)
-- Heartbeat ping every 30 seconds
+- Owns one viewer WebSocket per streamer, held by the tabs and pop-outs showing it (ADR 008)
+- Reconnects with exponential backoff and jitter, no attempt cap, replaying the gap via `?since=`
+- App-level `ping` every 20 s; a socket silent for 40 s is replaced (half-open detection)
 - Proxies API calls from content scripts (bypasses CORS)
 - JWT token storage and expiration validation
-- Broadcasts messages to all tabs via `chrome.tabs.sendMessage`
+- Sends each streamer's frames only to the tabs holding it (`chrome.tabs.sendMessage`, or the pop-out port)
 - Sets extension badge to reflect connection state (✓/✗/!/empty)
 
 ### 2. Content Scripts (`src/content-scripts/`)

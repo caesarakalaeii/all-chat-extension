@@ -21,7 +21,7 @@
  *
  * Handles:
  * - API proxy for content scripts (bypass CORS)
- * - WebSocket connection management
+ * - Viewer WebSocket management (one socket per streamer, docs/adr/008)
  * - Token storage and validation
  * - Message relay to content scripts
  */
@@ -48,6 +48,13 @@ import {
 import { computeBackoffDelay } from '../lib/backoff';
 import { isConfirmedNotPublic } from '../lib/closeDecision';
 import {
+  HEARTBEAT_INTERVAL_MS,
+  LIVENESS_TIMEOUT_MS,
+  WATCHDOG_INTERVAL_MS,
+  isConnectionStale,
+} from '../lib/liveness';
+import { StreamerHolders, holdStreamer, releaseTab, streamerForTab } from '../lib/streamerHolders';
+import {
   advancesWatermark,
   buildViewerSocketUrl,
   coerceWatermark,
@@ -59,47 +66,94 @@ import {
 // Registry of connected pop-out window ports
 const popoutPorts: Set<chrome.runtime.Port> = new Set();
 
-// WebSocket connection
-let wsConnection: WebSocket | null = null;
-let wsStreamerUsername: string | null = null;
-// viewer_public from the most recent GET_STREAMER_INFO fetch, and the streamer
-// it belongs to. Consumed by the socket close handler; full contract in
-// lib/closeDecision.
-let wsStreamerViewerPublic: boolean | null = null;
-let wsStreamerViewerPublicFor: string | null = null;
-// Reconnect attempt counter driving the exponential backoff. There is no
-// maximum — like the web overlay, the extension retries indefinitely so a
-// redeployment longer than the old ~55s cap no longer leaves the socket dead.
-let wsReconnectAttempts = 0;
-let reconnectTimeoutId: ReturnType<typeof setTimeout> | null = null;
+// --- Viewer sockets: one per streamer, held by tabs (docs/adr/008) ---
 
+type ConnectionState = 'connected' | 'connecting' | 'reconnecting' | 'disconnected' | 'failed';
+
+interface StreamerSocket {
+  socket: WebSocket | null;
+  state: ConnectionState;
+  /**
+   * Reconnect attempt counter driving the exponential backoff. There is no
+   * maximum: like the web overlay, the extension retries indefinitely so a
+   * long redeployment never leaves the socket dead.
+   */
+  attempts: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  watchdogTimer: ReturnType<typeof setInterval> | null;
+  /**
+   * In-memory mirror of the persisted `ws_last_seen` watermark, so the hot
+   * message path does not await storage on every frame (see ../lib/lastSeen).
+   */
+  lastSeenMs: number;
+  /** When the socket was created or last received anything (../lib/liveness). */
+  lastActivityMs: number;
+}
+
+const sockets = new Map<string, StreamerSocket>();
+// Which tabs hold which streamer's socket (../lib/streamerHolders).
+let holders: StreamerHolders = {};
+// One connect at a time per streamer: concurrent requests share the attempt.
+const connectsInFlight = new Map<string, Promise<void>>();
+// viewer_public per streamer from the most recent GET_STREAMER_INFO fetch.
+// Consumed by the socket close handler; full contract in lib/closeDecision.
+const viewerPublicByStreamer = new Map<string, boolean | null>();
 
 // Alarm name used to wake the service worker periodically so it can detect
 // and recover from WebSocket drops caused by MV3 service worker termination.
-// chrome.alarms is the only reliable keepalive mechanism in MV3 (setInterval
-// does not prevent the worker from being evicted).
+// chrome.alarms is the only reliable wake-up mechanism in MV3 (setInterval
+// does not survive the worker being evicted).
 const KEEPALIVE_ALARM = 'allchat-ws-keepalive';
 
-// chrome.storage.session key for persisting the active streamer across
-// service worker restarts. Session storage is cleared when the browser closes.
-const SESSION_STREAMER_KEY = 'ws_active_streamer';
+// chrome.storage.session keys. Session storage (not local) so they are cleared
+// when the browser closes. The holder map lets a restarted worker reconnect
+// every held streamer. The attempt counters let it resume the existing backoff:
+// without them a worker evicted mid-outage restarts at attempt 0 on wake, and
+// every evicted worker hammers the server in lockstep on recovery.
+const SESSION_HOLDERS_KEY = 'ws_holders';
+const SESSION_ATTEMPTS_KEY = 'ws_reconnect_attempts_by_streamer';
 
-// chrome.storage.session key persisting the reconnect attempt counter. Without
-// this, an MV3 worker evicted mid-outage restarts at attempt 0 on wake, so its
-// backoff resets to ~1s and every evicted worker hammers the server in lockstep
-// on recovery. Persisting it lets a restarted worker resume the existing
-// backoff. Session storage (not local) so it's cleared when the browser closes.
-const SESSION_RECONNECT_ATTEMPTS_KEY = 'ws_reconnect_attempts';
-
-/** Mirror the in-memory reconnect counter to session storage (best-effort). */
-function persistReconnectAttempts(): void {
-  chrome.storage.session.set({ [SESSION_RECONNECT_ATTEMPTS_KEY]: wsReconnectAttempts }).catch(() => {});
+/** Tabs are the holders; a pop-out window is a tab too. */
+function holderId(tab: chrome.tabs.Tab | undefined): number {
+  // ponytail: a sender without a tab (not seen in practice) shares bucket -1
+  // and is never released by tab removal.
+  return tab?.id ?? -1;
 }
 
-// In-memory mirror of the persisted `ws_last_seen` watermark for the active
-// streamer, so the hot message path does not await storage on every frame. The
-// key layout and the decisions around it live in ../lib/lastSeen.
-let wsLastSeenMs = 0;
+function socketEntry(streamer: string): StreamerSocket {
+  let entry = sockets.get(streamer);
+  if (!entry) {
+    entry = {
+      socket: null,
+      state: 'disconnected',
+      attempts: 0,
+      reconnectTimer: null,
+      heartbeatTimer: null,
+      watchdogTimer: null,
+      lastSeenMs: 0,
+      lastActivityMs: 0,
+    };
+    sockets.set(streamer, entry);
+  }
+  return entry;
+}
+
+/** Persist the holder map and keep the keepalive alarm running while anything is held. */
+function persistHolders(): void {
+  chrome.storage.session.set({ [SESSION_HOLDERS_KEY]: holders }).catch(() => {});
+  if (Object.keys(holders).length > 0) {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.9 });
+  } else {
+    chrome.alarms.clear(KEEPALIVE_ALARM);
+  }
+}
+
+/** Mirror the in-memory reconnect counters to session storage (best-effort). */
+function persistAttempts(): void {
+  const attempts = Object.fromEntries([...sockets].map(([streamer, entry]) => [streamer, entry.attempts]));
+  chrome.storage.session.set({ [SESSION_ATTEMPTS_KEY]: attempts }).catch(() => {});
+}
 
 /**
  * Read the persisted watermark for a streamer. Returns 0 when there is none,
@@ -119,21 +173,11 @@ async function loadLastSeen(streamerUsername: string): Promise<number> {
 }
 
 /** Advance the watermark if this message is newer, and persist it. */
-function advanceLastSeen(streamerUsername: string, timestampMs: number): void {
-  const next = nextWatermark(wsLastSeenMs, timestampMs);
-  if (next === wsLastSeenMs) return;
-  wsLastSeenMs = next;
+function advanceLastSeen(streamerUsername: string, entry: StreamerSocket, timestampMs: number): void {
+  const next = nextWatermark(entry.lastSeenMs, timestampMs);
+  if (next === entry.lastSeenMs) return;
+  entry.lastSeenMs = next;
   chrome.storage.local.set({ [lastSeenKey(streamerUsername)]: next }).catch(() => {});
-}
-
-/**
- * Drop a streamer's watermark. Called when the active streamer changes:
- * replaying overlay A's window into overlay B's chat is worse than the gap it
- * would have filled.
- */
-function clearLastSeen(streamerUsername: string): void {
-  wsLastSeenMs = 0;
-  chrome.storage.local.remove(lastSeenKey(streamerUsername)).catch(() => {});
 }
 
 /**
@@ -210,34 +254,52 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-// Restore WebSocket connection if the service worker was restarted while a
-// session was active (e.g. due to MV3 30-second idle eviction).
-(async () => {
-  const result = await chrome.storage.session.get([SESSION_STREAMER_KEY, SESSION_RECONNECT_ATTEMPTS_KEY]);
-  const savedStreamer = result[SESSION_STREAMER_KEY] as string | undefined;
-  if (savedStreamer) {
-    // Resume the existing backoff rather than restarting at attempt 0.
-    wsReconnectAttempts = (result[SESSION_RECONNECT_ATTEMPTS_KEY] as number | undefined) ?? 0;
-    console.log('[AllChat] Service worker restarted — restoring connection for:', savedStreamer);
-    connectWebSocket(savedStreamer);
+// Restore the holder map if the service worker was restarted while sockets
+// were held (e.g. MV3 idle eviction). Every entry point that touches the map
+// awaits this first, so a wake-up event can never act on an empty map.
+const restored: Promise<void> = (async () => {
+  try {
+    const result = await chrome.storage.session.get([SESSION_HOLDERS_KEY, SESSION_ATTEMPTS_KEY]);
+    holders = (result[SESSION_HOLDERS_KEY] as StreamerHolders | undefined) ?? {};
+    const attempts = (result[SESSION_ATTEMPTS_KEY] as Record<string, number> | undefined) ?? {};
+    // Resume each streamer's existing backoff rather than restarting at attempt 0.
+    for (const streamer of Object.keys(holders)) {
+      socketEntry(streamer).attempts = attempts[streamer] ?? 0;
+    }
+  } catch {
+    holders = {};
   }
 })();
 
-// Wake up every ~1 minute and reconnect if the WebSocket dropped while the
-// worker was suspended.
+restored.then(() => {
+  const held = Object.keys(holders);
+  if (held.length === 0) return;
+  console.log('[AllChat] Service worker restarted — restoring sockets for:', held);
+  held.forEach((streamer) => connectWebSocket(streamer));
+});
+
+// Wake up every ~1 minute and reconnect any held streamer whose socket dropped
+// (or went silent) while the worker was suspended.
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== KEEPALIVE_ALARM) return;
-  const result = await chrome.storage.session.get(SESSION_STREAMER_KEY);
-  const savedStreamer = result[SESSION_STREAMER_KEY] as string | undefined;
-  if (savedStreamer && (!wsConnection || wsConnection.readyState !== WebSocket.OPEN)) {
-    console.log('[AllChat] Keepalive alarm: reconnecting WebSocket for:', savedStreamer);
-    connectWebSocket(savedStreamer);
+  await restored;
+  for (const streamer of Object.keys(holders)) {
+    if (!isSocketLive(streamer)) {
+      console.log('[AllChat] Keepalive alarm: reconnecting WebSocket for:', streamer);
+      connectWebSocket(streamer);
+    }
   }
 });
 
-// Connection states
-type ConnectionState = 'connected' | 'connecting' | 'reconnecting' | 'disconnected' | 'failed';
-let currentConnectionState: ConnectionState = 'disconnected';
+// A closed tab (or pop-out window) stops holding its streamer.
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await restored;
+  if (streamerForTab(holders, tabId) === null) return;
+  const change = releaseTab(holders, tabId);
+  holders = change.holders;
+  change.released.forEach(dropStreamer);
+  persistHolders();
+});
 
 /**
  * Extension installation handler
@@ -263,22 +325,31 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
   (async () => {
     try {
       switch (message.type) {
-        case 'GET_STREAMER_INFO':
+        case 'GET_STREAMER_INFO': {
           const info = await fetchStreamerInfo(message.username);
-          wsStreamerViewerPublic = info.viewer_public ?? null;
-          wsStreamerViewerPublicFor = info.username;
+          viewerPublicByStreamer.set(info.username, info.viewer_public ?? null);
           sendResponse({ success: true, data: info });
           break;
+        }
 
-        case 'CONNECT_WEBSOCKET':
-          await connectWebSocket(message.streamerUsername);
+        case 'CONNECT_WEBSOCKET': {
+          await restored;
+          const streamer = message.streamerUsername;
+          const change = holdStreamer(holders, holderId(sender.tab), streamer);
+          holders = change.holders;
+          change.released.forEach(dropStreamer);
+          persistHolders();
+          if (isSocketLive(streamer)) {
+            // Re-send the current state so a fresh tab bar / iframe (page
+            // reload, SPA navigation) picks it up.
+            console.log('[AllChat] Already connected to streamer:', streamer);
+            broadcastConnectionState(streamer, socketEntry(streamer).state);
+          } else {
+            await connectWebSocket(streamer);
+          }
           sendResponse({ success: true });
           break;
-
-        case 'DISCONNECT_WEBSOCKET':
-          disconnectWebSocket();
-          sendResponse({ success: true });
-          break;
+        }
 
         case 'SEND_CHAT_MESSAGE':
           await sendChatMessage(message.streamerUsername, message.message);
@@ -404,15 +475,20 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, sender, sendRes
           sendResponse({ success: true });
           break;
 
-        case 'GET_CONNECTION_STATE':
+        case 'GET_CONNECTION_STATE': {
+          // Answer for the streamer the asking tab holds.
+          await restored;
+          const streamer = streamerForTab(holders, holderId(sender.tab));
+          const entry = streamer ? sockets.get(streamer) : undefined;
           sendResponse({
             success: true,
             data: {
-              state: currentConnectionState,
-              attempts: wsReconnectAttempts
-            }
+              state: entry?.state ?? 'disconnected',
+              attempts: entry?.attempts ?? 0,
+            },
           });
           break;
+        }
 
         case 'CLOSE_POPOUT_WINDOWS':
           // Firefox fallback: content scripts can't reliably call `popoutWindow.close()`
@@ -536,114 +612,130 @@ async function fetchStreamerInfo(username: string): Promise<StreamerInfo> {
 }
 
 /**
- * Connect to viewer WebSocket for real-time messages
- * Uses /ws/chat/{streamer} endpoint which does NOT trigger YouTube polling
- * and does not expose the secret overlay ID
+ * True when the streamer has a socket that is open (or still opening) and has
+ * not gone silent. `readyState` alone is not enough: a half-open socket stays
+ * OPEN forever (../lib/liveness).
  */
-async function connectWebSocket(streamerUsername: string): Promise<void> {
-  // If already connected to this streamer, re-broadcast current state so newly
-  // created tab bars / iframes pick it up (e.g. after SPA navigation).
-  if (wsConnection && wsConnection.readyState === WebSocket.OPEN && wsStreamerUsername === streamerUsername) {
-    console.log('[AllChat] Already connected to streamer:', streamerUsername);
-    broadcastConnectionState('connected');
-    return;
-  }
+function isSocketLive(streamer: string): boolean {
+  const entry = sockets.get(streamer);
+  const socket = entry?.socket;
+  if (!entry || !socket) return false;
+  const opening = socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING;
+  return opening && !isConnectionStale(entry.lastActivityMs, Date.now());
+}
 
-  // Switching streamers: drop the outgoing one's watermark before we lose the
-  // handle on it. Replaying overlay A's window into overlay B's chat is worse
-  // than the gap it would have filled.
-  if (wsStreamerUsername && wsStreamerUsername !== streamerUsername) {
-    clearLastSeen(wsStreamerUsername);
-  }
+/**
+ * Stop the entry's timers (including a pending reconnect), detach its socket
+ * and close it. The socket's close event is then ignored.
+ */
+function retireSocket(entry: StreamerSocket): void {
+  if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer);
+  if (entry.watchdogTimer) clearInterval(entry.watchdogTimer);
+  if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+  entry.heartbeatTimer = null;
+  entry.watchdogTimer = null;
+  entry.reconnectTimer = null;
+  const socket = entry.socket;
+  entry.socket = null;
+  socket?.close();
+}
 
-  // Disconnect from previous connection if any
-  if (wsConnection) {
-    wsConnection.close();
+/**
+ * Forget a streamer nobody holds any more: close its socket, stop reconnecting
+ * and drop its watermark, so a later visit starts as a first-time viewer.
+ */
+function dropStreamer(streamer: string): void {
+  const entry = sockets.get(streamer);
+  if (entry) {
+    retireSocket(entry);
+    sockets.delete(streamer);
+    persistAttempts();
   }
+  if (holders[streamer]) {
+    const { [streamer]: _dropped, ...rest } = holders;
+    holders = rest;
+    persistHolders();
+  }
+  chrome.storage.local.remove(lastSeenKey(streamer)).catch(() => {});
+}
 
-  // Persist active streamer so a restarted service worker can reconnect.
-  await chrome.storage.session.set({ [SESSION_STREAMER_KEY]: streamerUsername });
-  // Ensure the keepalive alarm is running.
-  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.9 });
+/**
+ * Connect the streamer's viewer socket. Concurrent calls for the same streamer
+ * (startup restore and the alarm firing on the same wake-up, a reload racing
+ * the watchdog) share one attempt instead of each opening a socket.
+ */
+function connectWebSocket(streamer: string): Promise<void> {
+  const inFlight = connectsInFlight.get(streamer);
+  if (inFlight) return inFlight;
+  const attempt = openSocket(streamer).finally(() => connectsInFlight.delete(streamer));
+  connectsInFlight.set(streamer, attempt);
+  return attempt;
+}
+
+/**
+ * Open a viewer socket for one streamer, replacing any previous one.
+ * Uses /ws/chat/{streamer}, which does NOT trigger YouTube polling and does
+ * not expose the secret overlay ID.
+ */
+async function openSocket(streamer: string): Promise<void> {
+  const entry = socketEntry(streamer);
+  retireSocket(entry);
 
   const apiUrl = await getApiGatewayUrl();
-  const wsUrl = apiUrl.replace(/^http/, 'ws');
 
   // Recover the gap. The viewer endpoint requires an explicit ?since= to replay
-  // anything at all — unlike the owner endpoint, a missing value means "send
-  // nothing", not "send everything", so that a first-time viewer is not dropped
-  // into five minutes of chat they never saw. That policy is right, but until
-  // now the extension sent no ?since= ever, which made it the one client
-  // reconnecting most often and recovering nothing: not after a redeploy, not
-  // after an MV3 eviction, not after a laptop woke up. Batch A made it reconnect
-  // forever; without this it reconnected forever into a hole.
-  //
-  // A watermark of 0 means we have never seen a message from this streamer, so
-  // we send no ?since= and inherit the first-time-viewer policy deliberately.
-  wsLastSeenMs = await loadLastSeen(streamerUsername);
+  // anything at all: a missing value means "send nothing", so a first-time
+  // viewer is not dropped into five minutes of chat they never saw. A
+  // watermark of 0 means we never saw a message from this streamer, so no
+  // ?since= goes out and that policy is inherited deliberately.
+  entry.lastSeenMs = await loadLastSeen(streamer);
 
-  // Use viewer-specific endpoint (does NOT trigger polling or expose overlay ID)
-  // Auth is sent as first WebSocket message instead of URL query parameter
-  const url = buildViewerSocketUrl(wsUrl, streamerUsername, wsLastSeenMs);
+  // Released while we awaited storage: nobody wants this socket any more.
+  if (!holders[streamer] || sockets.get(streamer) !== entry) return;
 
+  // Auth is sent as the first WebSocket message instead of a URL parameter.
+  const url = buildViewerSocketUrl(apiUrl.replace(/^http/, 'ws'), streamer, entry.lastSeenMs);
   console.log('[AllChat] Connecting to viewer WebSocket:', url);
+  broadcastConnectionState(streamer, entry.attempts > 0 ? 'reconnecting' : 'connecting');
 
-  // A different KNOWN streamer starts a fresh connect flow: the previous
-  // streamer's accumulated backoff must not make this socket read as a later
-  // attempt (which would suppress the first-attempt OVERLAY_NOT_PUBLIC
-  // classification). wsStreamerUsername is null after an MV3 worker restart
-  // (where the restored counter belongs to the streamer being reconnected)
-  // or after a disconnect, which zeroes the counter itself.
-  if (wsStreamerUsername !== null && wsStreamerUsername !== streamerUsername) {
-    wsReconnectAttempts = 0;
-    persistReconnectAttempts();
-  }
-
-  // Broadcast connecting state
-  const state = wsReconnectAttempts > 0 ? 'reconnecting' : 'connecting';
-  broadcastConnectionState(state);
-
-  // Snapshot the socket's identity at creation: a previous streamer's close
-  // event (fired asynchronously after close()) must be classified against the
-  // streamer and attempt count THIS socket was created with, not the live
-  // globals, which already point at the new connection. Full contract in
-  // lib/closeDecision.
   const socket = new WebSocket(url);
-  const socketStreamer = streamerUsername;
-  const socketAttempts = wsReconnectAttempts;
-  wsConnection = socket;
-  // Retire a viewer_public recorded for a different streamer. Keyed on the
-  // flag's owner, not wsStreamerUsername, so a fresh-visit flag stays
-  // reachable; the close handler's owner === socketStreamer check is the
-  // actual guard.
-  if (wsStreamerViewerPublicFor !== null && wsStreamerViewerPublicFor !== streamerUsername) {
-    wsStreamerViewerPublic = null;
-    wsStreamerViewerPublicFor = null;
-  }
-  wsStreamerUsername = streamerUsername;
+  // The close handler classifies against the attempt count THIS socket was
+  // created with (lib/closeDecision).
+  const socketAttempts = entry.attempts;
+  entry.socket = socket;
+  // Counting from creation means a handshake that hangs goes stale too.
+  entry.lastActivityMs = Date.now();
+  entry.heartbeatTimer = setInterval(() => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }));
+  }, HEARTBEAT_INTERVAL_MS);
+  entry.watchdogTimer = setInterval(() => {
+    if (!isConnectionStale(entry.lastActivityMs, Date.now())) return;
+    console.warn(`[AllChat] No traffic from ${streamer} for ${LIVENESS_TIMEOUT_MS}ms; replacing the socket`);
+    retireSocket(entry);
+    scheduleReconnect(streamer, entry);
+  }, WATCHDOG_INTERVAL_MS);
 
   socket.onopen = async () => {
-    console.log('[AllChat] WebSocket connected successfully!');
-    wsReconnectAttempts = 0;
-    persistReconnectAttempts();
-    startWebSocketHeartbeat();
+    if (entry.socket !== socket) return;
+    console.log('[AllChat] WebSocket connected successfully!', streamer);
+    entry.attempts = 0;
+    persistAttempts();
 
-    // Authenticate via first message instead of URL param
     const token = await getViewerToken();
-    if (token && socket) {
+    if (token && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'auth', data: { token } }));
     }
 
-    // Update extension badge
     chrome.action.setBadgeBackgroundColor({ color: '#00ff00' });
     chrome.action.setBadgeText({ text: '✓' });
     chrome.action.setTitle({ title: 'AllChat' });
-
-    // Broadcast connected state
-    broadcastConnectionState('connected');
+    broadcastConnectionState(streamer, 'connected');
   };
 
   socket.onmessage = (event) => {
+    // A retired socket's late frames would duplicate what its replacement delivers.
+    if (entry.socket !== socket) return;
+    entry.lastActivityMs = Date.now();
     try {
       const message = JSON.parse(event.data);
       if (!message || typeof message !== 'object' || typeof message.type !== 'string') {
@@ -654,220 +746,130 @@ async function connectWebSocket(streamerUsername: string): Promise<void> {
       // Advance the `ws_last_seen` watermark on anything carrying a message
       // timestamp, so the next reconnect asks for the gap starting here.
       // Replayed frames count too: they are messages we have now seen.
-      if (wsConnection === socket && advancesWatermark(message.type)) {
-        advanceLastSeen(streamerUsername, extractMessageTimestamp(message));
+      if (advancesWatermark(message.type)) {
+        advanceLastSeen(streamer, entry, extractMessageTimestamp(message));
       }
 
-      handleWebSocketMessage(message);
+      handleWebSocketMessage(streamer, message);
     } catch (error) {
       console.error('[AllChat] Failed to parse WebSocket message:', error);
     }
   };
 
   socket.onerror = (error) => {
-    console.error('[AllChat] WebSocket error:', error);
-    console.error('[AllChat] WebSocket URL was:', url);
-    console.error('[AllChat] WebSocket readyState:', socket.readyState);
-    if (wsConnection !== socket) return;
+    console.error('[AllChat] WebSocket error:', error, 'URL:', url, 'readyState:', socket.readyState);
+    if (entry.socket !== socket) return;
     chrome.action.setBadgeBackgroundColor({ color: '#ff0000' });
     chrome.action.setBadgeText({ text: '✗' });
   };
 
-  socket.onclose = async (event) => {
+  socket.onclose = (event) => {
     console.log('[AllChat] WebSocket closed - Code:', event.code, 'Reason:', event.reason, 'Clean:', event.wasClean);
-    // Superseded: another connectWebSocket call already replaced this socket.
-    // Its close must not clear the new socket's timeout, badge, or state.
-    if (wsConnection !== socket) return;
-
-    stopWebSocketHeartbeat();
+    // Retired or superseded: its replacement owns the timers, badge and state.
+    if (entry.socket !== socket) return;
+    retireSocket(entry);
     chrome.action.setBadgeBackgroundColor({ color: '#888888' });
     chrome.action.setBadgeText({ text: '' });
 
-    // Clear any pending reconnect timeout
-    if (reconnectTimeoutId) {
-      clearTimeout(reconnectTimeoutId);
-      reconnectTimeoutId = null;
-    }
-
-    // First-attempt 1006 classification contract lives in lib/closeDecision;
-    // the socket snapshot makes it immune to globals already repointed at a
-    // newer connection.
     if (isConfirmedNotPublic({
       code: event.code,
       attempts: socketAttempts,
-      viewerPublic: wsStreamerViewerPublic,
-      viewerPublicStreamer: wsStreamerViewerPublicFor,
-      streamer: socketStreamer,
+      viewerPublic: viewerPublicByStreamer.get(streamer) ?? null,
+      viewerPublicStreamer: viewerPublicByStreamer.has(streamer) ? streamer : null,
+      streamer,
     })) {
       console.error('[AllChat] Streamer fetched as not public for viewers; giving up on first-attempt 1006');
       chrome.action.setBadgeBackgroundColor({ color: '#ff9900' });
       chrome.action.setBadgeText({ text: '!' });
-
-      // Settle the session: the keepalive alarm must not wake up and silently
-      // resume reconnecting a streamer we just told the user is not public
-      // (the retry UI would overwrite this failed banner within a minute).
-      // The user can still reconnect explicitly via the Retry button, which
-      // reloads the page and re-runs the full fetch -> connect flow.
-      await chrome.storage.session.remove(SESSION_STREAMER_KEY);
-      chrome.alarms.clear(KEEPALIVE_ALARM);
-      wsReconnectAttempts = 0;
-      persistReconnectAttempts();
-
-      // Broadcast failed state with specific error
-      broadcastConnectionState('failed', {
+      broadcastConnectionState(streamer, 'failed', {
         error: 'OVERLAY_NOT_PUBLIC',
-        message: `${socketStreamer} has not enabled "Public for Viewers" on their overlay. They need to enable this setting at allch.at`
+        message: `${streamer} has not enabled "Public for Viewers" on their overlay. They need to enable this setting at allch.at`,
       });
+      // Settle: neither the alarm nor a worker restart may silently resume a
+      // streamer we just told the user is not public. The Retry button reloads
+      // the page, which re-runs the full fetch -> connect flow.
+      dropStreamer(streamer);
       return;
     }
 
-    // Attempt reconnection — no attempt cap (matches the web overlay, which
-    // retries indefinitely). Exponential backoff with jitter bounds the retry
-    // rate, so a redeploy longer than the old ~55s / 10-attempt cap no longer
-    // leaves the socket permanently dead.
-    wsReconnectAttempts++;
-    persistReconnectAttempts();
-    const delay = computeBackoffDelay(wsReconnectAttempts);
-    console.log(`[AllChat] Reconnecting in ${Math.round(delay)}ms (attempt ${wsReconnectAttempts})`);
-
-    // Reconnecting badge (orange) + tooltip — visible signal that the socket
-    // is down and retrying, rather than the ambiguous cleared badge.
-    chrome.action.setBadgeBackgroundColor({ color: '#ff9900' });
-    chrome.action.setBadgeText({ text: '↻' });
-    chrome.action.setTitle({ title: 'AllChat — reconnecting…' });
-
-    // Broadcast reconnecting state with countdown
-    broadcastConnectionState('reconnecting', {
-      reconnectIn: delay,
-    });
-
-    reconnectTimeoutId = setTimeout(() => {
-      if (wsStreamerUsername) {
-        connectWebSocket(wsStreamerUsername);
-      }
-    }, delay);
+    scheduleReconnect(streamer, entry);
   };
 }
-/**
- * Disconnect from WebSocket
- */
-function disconnectWebSocket(): void {
-  chrome.storage.session.remove(SESSION_STREAMER_KEY);
-  chrome.alarms.clear(KEEPALIVE_ALARM);
-  if (wsConnection) {
-    wsConnection.close();
-    wsConnection = null;
-    wsStreamerUsername = null;
-    wsStreamerViewerPublic = null;
-    wsStreamerViewerPublicFor = null;
-  }
-  stopWebSocketHeartbeat();
-
-  // Clear reconnect timeout
-  if (reconnectTimeoutId) {
-    clearTimeout(reconnectTimeoutId);
-    reconnectTimeoutId = null;
-  }
-
-  // Reset state
-  wsReconnectAttempts = 0;
-  broadcastConnectionState('disconnected');
-}
 
 /**
- * Start WebSocket heartbeat.
- * The server sends WebSocket protocol-level pings every 30 s; the browser's
- * WebSocket implementation responds with pongs automatically, so no
- * application-level ping is needed here. The keepalive alarm handles
- * service-worker restart recovery instead of setInterval.
+ * Retry with exponential backoff and jitter. No attempt cap (matches the web
+ * overlay), so a long redeploy never leaves the socket permanently dead.
  */
-function startWebSocketHeartbeat(): void {
-  // Intentionally empty: server-side protocol pings keep the connection alive.
-  // Recovery from service-worker eviction is handled by KEEPALIVE_ALARM.
-}
+function scheduleReconnect(streamer: string, entry: StreamerSocket): void {
+  entry.attempts++;
+  persistAttempts();
+  const delay = computeBackoffDelay(entry.attempts);
+  console.log(`[AllChat] Reconnecting ${streamer} in ${Math.round(delay)}ms (attempt ${entry.attempts})`);
 
-/**
- * Stop WebSocket heartbeat.
- */
-function stopWebSocketHeartbeat(): void {
-  // No-op: alarm is cleared only on an explicit disconnectWebSocket() call
-  // so it continues running across automatic service-worker restarts.
+  // Reconnecting badge (orange) + tooltip: a visible signal that the socket is
+  // down and retrying, rather than the ambiguous cleared badge.
+  chrome.action.setBadgeBackgroundColor({ color: '#ff9900' });
+  chrome.action.setBadgeText({ text: '↻' });
+  chrome.action.setTitle({ title: 'AllChat — reconnecting…' });
+  broadcastConnectionState(streamer, 'reconnecting', { reconnectIn: delay });
+
+  entry.reconnectTimer = setTimeout(() => {
+    entry.reconnectTimer = null;
+    if (sockets.get(streamer) === entry) connectWebSocket(streamer);
+  }, delay);
 }
 
 /**
  * Broadcast a message to all connected pop-out window ports.
- * Called alongside tab-based broadcast in broadcastConnectionState and handleWebSocketMessage.
  */
 function broadcastToPorts(message: Record<string, unknown>): void {
-  popoutPorts.forEach((port) => {
-    try {
-      port.postMessage(message);
-    } catch (err) {
-      console.warn('[AllChat] Failed to send to pop-out port, removing:', err);
-      popoutPorts.delete(port);
+  popoutPorts.forEach((port) => postToPort(port, message));
+}
+
+function postToPort(port: chrome.runtime.Port, message: Record<string, unknown>): void {
+  try {
+    port.postMessage(message);
+  } catch (err) {
+    console.warn('[AllChat] Failed to send to pop-out port, removing:', err);
+    popoutPorts.delete(port);
+  }
+}
+
+/**
+ * Deliver a message to the tabs holding `streamer`: a pop-out window over its
+ * port, a platform tab through its content script (which relays to its iframe).
+ * Other tabs never see it, so their chat and tab-bar dot reflect only their own
+ * streamer's socket.
+ */
+function sendToHolders(streamer: string, message: Record<string, unknown>): void {
+  for (const tabId of holders[streamer] ?? []) {
+    const port = [...popoutPorts].find((p) => holderId(p.sender?.tab) === tabId);
+    if (port) {
+      postToPort(port, message);
+      continue;
     }
-  });
+    chrome.tabs.sendMessage(tabId, message).catch((err) => {
+      console.warn(`[AllChat] Failed to send ${message.type} to tab ${tabId}:`, err.message);
+    });
+  }
 }
 
-/**
- * Broadcast connection state to all tabs
- */
-function broadcastConnectionState(state: ConnectionState, details?: any): void {
-  currentConnectionState = state;
-
-  console.log('[AllChat] Broadcasting connection state:', state);
-
-  chrome.tabs.query({ url: ['https://www.twitch.tv/*', 'https://www.youtube.com/*', 'https://kick.com/*'] }, (tabs) => {
-    tabs.forEach((tab) => {
-      if (tab.id) {
-        chrome.tabs.sendMessage(tab.id, {
-          type: 'CONNECTION_STATE',
-          data: {
-            state,
-            attempts: wsReconnectAttempts,
-            ...details,
-          },
-          streamer: wsStreamerUsername,
-        }).catch((err) => {
-          console.warn(`[AllChat] Failed to send CONNECTION_STATE to tab ${tab.id}:`, err.message);
-        });
-      }
-    });
-  });
-
-  // Also broadcast to pop-out windows via ports
-  broadcastToPorts({
+/** Record and deliver a streamer's connection state to the tabs holding it. */
+function broadcastConnectionState(streamer: string, state: ConnectionState, details?: Record<string, unknown>): void {
+  const entry = sockets.get(streamer);
+  if (entry) entry.state = state;
+  console.log('[AllChat] Connection state:', streamer, state);
+  sendToHolders(streamer, {
     type: 'CONNECTION_STATE',
-    data: {
-      state,
-      attempts: wsReconnectAttempts,
-      ...details,
-    },
+    data: { state, attempts: entry?.attempts ?? 0, ...details },
+    streamer,
   });
 }
 
-/**
- * Handle WebSocket message and broadcast to content scripts
- */
-function handleWebSocketMessage(message: any): void {
-  console.log('[AllChat] WebSocket message:', message.type);
-
-  chrome.tabs.query({ url: ['https://www.twitch.tv/*', 'https://www.youtube.com/*', 'https://kick.com/*'] }, (tabs) => {
-    tabs.forEach((tab) => {
-      if (tab.id) {
-        chrome.tabs.sendMessage(tab.id, {
-          type: 'WS_MESSAGE',
-          data: message,
-          streamer: wsStreamerUsername,
-        }).catch((err) => {
-          console.warn(`[AllChat] Failed to send WS_MESSAGE to tab ${tab.id}:`, err.message);
-        });
-      }
-    });
-  });
-
-  // Also broadcast to pop-out windows via ports
-  broadcastToPorts({ type: 'WS_MESSAGE', data: message });
+/** Deliver a WebSocket frame to the tabs holding its streamer. */
+function handleWebSocketMessage(streamer: string, message: { type: string }): void {
+  console.log('[AllChat] WebSocket message:', streamer, message.type);
+  sendToHolders(streamer, { type: 'WS_MESSAGE', data: message, streamer });
 }
 
 /**

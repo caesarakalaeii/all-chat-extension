@@ -54,7 +54,6 @@ export interface ViewerInfo {
 export type ExtensionMessage =
   | { type: 'GET_STREAMER_INFO'; username: string }
   | { type: 'CONNECT_WEBSOCKET'; streamerUsername: string }
-  | { type: 'DISCONNECT_WEBSOCKET' }
   | { type: 'SEND_CHAT_MESSAGE'; streamerUsername: string; message: string }
   | { type: 'DO_LOGIN'; platform: 'twitch' | 'youtube' | 'kick'; streamerUsername?: string }
   | { type: 'OPEN_AUTH_TAB'; platform: 'twitch' | 'youtube' | 'kick'; streamerUsername?: string }

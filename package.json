@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@fontsource/dm-mono": "^5.3.0",
-    "@fontsource/inter": "^5.3.0",
+    "@fontsource/inter": "^5.3.2",
     "@playwright/test": "^1.64.1",
     "@tailwindcss/postcss": "^4.3.5",
     "clsx": "^2.1.0",
